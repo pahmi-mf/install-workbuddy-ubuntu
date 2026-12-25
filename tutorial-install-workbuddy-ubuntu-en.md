@@ -135,31 +135,89 @@ UI language: avatar (bottom left) → **Settings** → **System Settings** → *
 
 ## 4. Update script (`update-workbuddy`)
 
-Save as `~/.local/bin/update-workbuddy` (ensure `~/.local/bin` is on your `PATH`):
+The repository provides [scripts/update-workbuddy.sh](./scripts/update-workbuddy.sh) to check and safely update the `workbuddyai` package directly from official WorkBuddy infrastructure.
+
+### Install the updater (user-level)
+
+No system-wide installation is required:
 
 ```bash
 mkdir -p ~/.local/bin
+install -m 755 scripts/update-workbuddy.sh ~/.local/bin/update-workbuddy
 ```
 
-What the script should do:
+Ensure `~/.local/bin` is on your `PATH`.
 
-1. Check version via `https://www.workbuddy.ai/v2/update?platform=workbuddy-linux-x64-deb`
-2. Rewrite the CDN URL (`linux-x64` / drop `-deb` in the filename)
-3. `sudo apt install` the `workbuddyai` package
-4. Re-run path normalization to `/opt/WorkBuddyAI`, sandbox fix, `.desktop`, and wrapper
+### Supported commands
 
-Usage:
+| Command | Behavior |
+| --- | --- |
+| `update-workbuddy` | Check and install a newer version after confirmation |
+| `update-workbuddy --check` | Check available updates without modifying the system |
+| `update-workbuddy --force` | Reinstall the available version after confirmation (downgrades require typing `DOWNGRADE`) |
+| `update-workbuddy --version` | Display the installed `workbuddyai` version |
+| `update-workbuddy --dry-run` | Run read-only checks and display planned actions without downloading the `.deb` or modifying system state |
+| `update-workbuddy --help` | Display usage documentation |
+
+Unknown or conflicting flags exit with code `2`.
+
+### Dependencies & supported platforms
+
+- **Required commands**: `bash`, `curl`, `python3`, `dpkg`, `dpkg-query`, `dpkg-deb`, `flock`, `apt-get` (`/usr/bin/apt-get`), and `sudo` (only when installing).
+- **Optional (for cache refresh / integrity)**: `sha256sum`, `md5sum`, `unshare`, `gtk-update-icon-cache`, `update-desktop-database`, `update-mime-database`.
+- **Architecture**: `amd64` / `x86_64`.
+- **Compatibility**:
+  - *Tested*: Linux Mint 21.3 (Ubuntu 22.04 `jammy` base, x86_64) for read-only discovery (`--version`, `--check`, `--dry-run`) and the mocked automated test suite.
+  - *Upstream guide verified*: Ubuntu 26.04 LTS (x86_64) for manual installation.
+  - *Theoretical (not yet tested for live privileged upgrades)*: Ubuntu 22.04, 24.04, 26.04; Linux Mint 21.x, 22.x.
+
+### Update workflow & safety mechanisms
+
+1. Acquires a concurrency lock (`flock`) so two updater instances cannot run simultaneously.
+2. Reads the installed version using `dpkg-query` (handles missing installations gracefully).
+3. Queries `https://www.workbuddy.ai/v2/update?platform=workbuddy-linux-x64-deb` over HTTPS (`TLSv1.2+`) with timeouts and bounded retries, and validates the JSON schema.
+4. Compares versions using Debian version semantics (`dpkg --compare-versions`). Handles the vendor's 3-segment `dpkg` version (`X.Y.Z`) vs 4-segment API build string (`X.Y.Z.BUILD`) without endless reinstall loops. Refuses unintended downgrades.
+5. Validates that all download and redirect URLs use HTTPS and belong to allowlisted vendor domains (`download.codebuddy.ai`, `www.workbuddy.ai`, `workbuddy.ai`). Probes the raw URL first and applies CDN normalization (`/linux-x64-deb/` → `/linux-x64/`, `WorkBuddy-linux-x64-deb-` → `WorkBuddy-linux-x64-`) only when needed.
+6. Audits `/opt/WorkBuddy AI` and `/opt/WorkBuddyAI` before making changes. Fails safely on broken symlinks, dual real directories, or unexpected symlink targets.
+7. Detects running WorkBuddy processes via `/proc` and asks you to quit the app cleanly rather than killing processes automatically.
+8. Downloads the `.deb` into a private `mktemp -d` directory (cleaned up via shell traps), checks size (`Content-Length`), verifies `sha256hash` if provided by the vendor (or `x-cos-meta-md5` for transport corruption only), and validates `Package`, `Architecture`, `Version`, and archive prefix with `dpkg-deb`.
+9. Runs `sudo /usr/bin/apt-get install -y` only after explicit confirmation (never runs a general system upgrade, never purges, and never touches `~/.workbuddy-ai`).
+10. Preserves or repairs `/opt/WorkBuddy AI -> /opt/WorkBuddyAI` (only when the `.deb` still installs to the space path), `chrome-sandbox` permissions (no `--no-sandbox`), CLI wrappers, `/usr/share/applications/workbuddyai.desktop`, icon pixmap, and desktop/icon/MIME caches.
+
+### Known limitations
+
+- **No vendor cryptographic signature yet**: At the time of verification, the official API returns an empty `sha256hash` and no GPG signature. The updater verifies HTTPS transport, domain allowlist, `Content-Length`, and optional `x-cos-meta-md5` (corruption check only, not cryptographic authenticity).
+- **3-segment vs 4-segment versions**: Because `dpkg` stores `X.Y.Z` while the API reports `X.Y.Z.BUILD`, a same-semver rebuild is reported as equal unless you explicitly run `update-workbuddy --force`.
+- **No automatic rollback**: If `apt-get` or a post-install step fails, the updater prints manual recovery instructions rather than claiming automatic rollback.
+- **No official apt repository**: Updates still require downloading the vendor `.deb` package.
+
+### Recovery procedures
+
+If an update is interrupted or fails:
 
 ```bash
-update-workbuddy          # update when a newer version is available
-update-workbuddy --force  # force download & reinstall
+# 1. Inspect package and directory state
+dpkg -s workbuddyai
+ls -la "/opt/WorkBuddy AI" /opt/WorkBuddyAI
+
+# 2. Repair interrupted apt/dpkg state
+sudo dpkg --configure -a
+sudo /usr/bin/apt-get install -f
+
+# 3. Verify sandbox and desktop launcher
+ls -la /opt/WorkBuddyAI/chrome-sandbox
+cat /usr/share/applications/workbuddyai.desktop
 ```
 
-> Ubuntu has **no** official WorkBuddy apt repo. Updates mean downloading a new `.deb` (in-app update may appear, but the Linux channel is often incomplete).
+Your user data in `~/.workbuddy-ai` is never modified or deleted by the updater.
 
-On this machine the script usually lives at:
+### Uninstall the updater
 
-`~/.local/bin/update-workbuddy`
+To remove only the updater command (without affecting WorkBuddy AI):
+
+```bash
+rm -f ~/.local/bin/update-workbuddy
+```
 
 ---
 

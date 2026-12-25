@@ -135,31 +135,89 @@ Bahasa UI: avatar (kiri bawah) → **Settings** → **System Settings** → **La
 
 ## 4. Script update (`update-workbuddy`)
 
-Simpan sebagai `~/.local/bin/update-workbuddy` (pastikan `~/.local/bin` ada di `PATH`):
+Repositori ini menyediakan [scripts/update-workbuddy.sh](./scripts/update-workbuddy.sh) untuk mengecek dan memperbarui paket `workbuddyai` secara aman langsung dari infrastruktur resmi WorkBuddy.
+
+### Install updater (level user)
+
+Tidak memerlukan instalasi system-wide:
 
 ```bash
 mkdir -p ~/.local/bin
+install -m 755 scripts/update-workbuddy.sh ~/.local/bin/update-workbuddy
 ```
 
-Isi script (inti perilaku):
+Pastikan `~/.local/bin` ada di `PATH`.
 
-1. Cek versi via `https://www.workbuddy.ai/v2/update?platform=workbuddy-linux-x64-deb`
-2. Perbaiki URL CDN (`linux-x64` / tanpa `-deb` di nama file)
-3. `sudo apt install` paket `workbuddyai`
-4. Jalankan ulang normalisasi path `/opt/WorkBuddyAI`, sandbox, `.desktop`, dan wrapper
+### Perintah yang didukung
 
-Pemakaian:
+| Perintah | Perilaku |
+| --- | --- |
+| `update-workbuddy` | Cek dan install versi lebih baru setelah konfirmasi |
+| `update-workbuddy --check` | Cek pembaruan tanpa mengubah sistem |
+| `update-workbuddy --force` | Install ulang versi yang tersedia setelah konfirmasi (downgrade wajib ketik `DOWNGRADE`) |
+| `update-workbuddy --version` | Tampilkan versi `workbuddyai` yang terpasang |
+| `update-workbuddy --dry-run` | Jalankan pemeriksaan read-only dan tampilkan rencana aksi tanpa mengunduh `.deb` atau mengubah sistem |
+| `update-workbuddy --help` | Tampilkan dokumentasi pemakaian |
+
+Flag yang tidak dikenal atau saling bertentangan akan keluar dengan kode `2`.
+
+### Dependensi & platform yang didukung
+
+- **Perintah wajib**: `bash`, `curl`, `python3`, `dpkg`, `dpkg-query`, `dpkg-deb`, `flock`, `apt-get` (`/usr/bin/apt-get`), dan `sudo` (hanya saat instalasi).
+- **Opsional (untuk refresh cache / integritas)**: `sha256sum`, `md5sum`, `unshare`, `gtk-update-icon-cache`, `update-desktop-database`, `update-mime-database`.
+- **Arsitektur**: `amd64` / `x86_64`.
+- **Kompatibilitas**:
+  - *Sudah diuji*: Linux Mint 21.3 (basis Ubuntu 22.04 `jammy`, x86_64) untuk pemeriksaan read-only (`--version`, `--check`, `--dry-run`) dan test suite dengan mock.
+  - *Panduan instalasi upstream terverifikasi*: Ubuntu 26.04 LTS (x86_64).
+  - *Teoretis (belum diuji untuk upgrade privileged langsung)*: Ubuntu 22.04, 24.04, 26.04; Linux Mint 21.x, 22.x.
+
+### Alur kerja & mekanisme keamanan
+
+1. Menggunakan kunci konkurensi (`flock`) agar dua instance updater tidak berjalan bersamaan.
+2. Membaca versi terpasang melalui `dpkg-query` (menangani instalasi yang belum ada secara rapi).
+3. Mengambil metadata dari `https://www.workbuddy.ai/v2/update?platform=workbuddy-linux-x64-deb` melalui HTTPS (`TLSv1.2+`) dengan timeout dan retry terbatas, lalu memvalidasi skema JSON.
+4. Membandingkan versi dengan semantik Debian (`dpkg --compare-versions`). Menangani perbedaan versi 3 segmen di `dpkg` (`X.Y.Z`) vs 4 segmen di API (`X.Y.Z.BUILD`) agar tidak terjadi reinstall berulang. Menolak downgrade tidak sengaja.
+5. Memvalidasi agar semua URL unduhan dan redirect menggunakan HTTPS serta berada di domain resmi (`download.codebuddy.ai`, `www.workbuddy.ai`, `workbuddy.ai`). Menguji URL asli terlebih dahulu dan hanya menormalisasi CDN (`/linux-x64-deb/` → `/linux-x64/`, `WorkBuddy-linux-x64-deb-` → `WorkBuddy-linux-x64-`) bila diperlukan.
+6. Mengaudit `/opt/WorkBuddy AI` dan `/opt/WorkBuddyAI` sebelum melakukan perubahan. Berhenti aman jika ada symlink rusak, dua direktori asli sekaligus, atau target symlink tidak terduga.
+7. Mendeteksi proses WorkBuddy yang berjalan melalui `/proc` dan meminta pengguna menutup aplikasi terlebih dahulu (tidak menghentikan paksa).
+8. Mengunduh `.deb` ke direktori sementara privat `mktemp -d` (dibersihkan lewat trap), memvalidasi ukuran (`Content-Length`), memeriksa `sha256hash` jika disediakan vendor (atau `x-cos-meta-md5` hanya untuk cek korupsi unduhan), serta memvalidasi `Package`, `Architecture`, `Version`, dan prefix arsip dengan `dpkg-deb`.
+9. Menjalankan `sudo /usr/bin/apt-get install -y` hanya setelah konfirmasi eksplisit (tidak menjalankan upgrade sistem umum, tidak melakukan purge, dan tidak menyentuh `~/.workbuddy-ai`).
+10. Mempertahankan atau memperbaiki `/opt/WorkBuddy AI -> /opt/WorkBuddyAI` (hanya jika `.deb` masih memakai path berspasi), izin `chrome-sandbox` (tanpa `--no-sandbox`), wrapper CLI, `/usr/share/applications/workbuddyai.desktop`, ikon pixmap, serta cache desktop/ikon/MIME.
+
+### Keterbatasan yang diketahui
+
+- **Belum ada tanda tangan kriptografis vendor**: Saat verifikasi, API resmi mengembalikan `sha256hash` kosong dan tidak menyediakan tanda tangan GPG. Updater memeriksa HTTPS, allowlist domain, `Content-Length`, dan `x-cos-meta-md5` opsional (hanya cek korupsi transfer, bukan keaslian kriptografis).
+- **Versi 3 segmen vs 4 segmen**: Karena `dpkg` menyimpan `X.Y.Z` sementara API melaporkan `X.Y.Z.BUILD`, rebuild dengan semver sama akan dianggap setara kecuali Anda menjalankan `update-workbuddy --force`.
+- **Tidak ada rollback otomatis**: Jika `apt-get` atau langkah pasca-instalasi gagal, updater menampilkan panduan pemulihan manual tanpa mengklaim rollback otomatis.
+- **Belum ada repo apt resmi**: Pembaruan tetap memerlukan pengunduhan paket `.deb` resmi.
+
+### Prosedur pemulihan
+
+Jika proses update terhenti atau gagal:
 
 ```bash
-update-workbuddy          # update jika ada versi baru
-update-workbuddy --force  # paksa unduh & reinstall
+# 1. Periksa status paket dan direktori
+dpkg -s workbuddyai
+ls -la "/opt/WorkBuddy AI" /opt/WorkBuddyAI
+
+# 2. Perbaiki status apt/dpkg yang terputus
+sudo dpkg --configure -a
+sudo /usr/bin/apt-get install -f
+
+# 3. Verifikasi sandbox dan launcher desktop
+ls -la /opt/WorkBuddyAI/chrome-sandbox
+cat /usr/share/applications/workbuddyai.desktop
 ```
 
-> Ubuntu **tidak** punya repo apt resmi WorkBuddy. Update = unduh `.deb` baru (in-app update bisa muncul, tapi channel Linux sering tidak lengkap).
+Data pengguna di `~/.workbuddy-ai` tidak pernah diubah atau dihapus oleh updater.
 
-Salinan script yang dipakai di mesin ini biasanya ada di:
+### Hapus updater
 
-`~/.local/bin/update-workbuddy`
+Untuk menghapus hanya perintah updater (tanpa memengaruhi WorkBuddy AI):
+
+```bash
+rm -f ~/.local/bin/update-workbuddy
+```
 
 ---
 
